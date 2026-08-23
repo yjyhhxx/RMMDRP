@@ -3,7 +3,7 @@ import random
 
 import numpy as np
 import torch
-from scipy.stats import pearsonr
+from scipy.stats import pearsonr, spearmanr
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 
@@ -18,8 +18,8 @@ def set_seed(seed: int) -> None:
     torch.backends.cudnn.deterministic = True
 
 
-def regression_metrics(y_true, y_pred):
-    """回归评估指标：MSE / RMSE / MAE / R² / PCC。"""
+def regression_metrics(y_true, y_pred) -> dict:
+    """回归评估指标：mse / rmse / mae / r2 / pcc / scc。"""
     mse = mean_squared_error(y_true, y_pred)
     return {
         "mse": float(mse),
@@ -27,4 +27,5 @@ def regression_metrics(y_true, y_pred):
         "mae": float(mean_absolute_error(y_true, y_pred)),
         "r2": float(r2_score(y_true, y_pred)),
         "pcc": float(pearsonr(y_true, y_pred)[0]),
+        "scc": float(spearmanr(y_true, y_pred)[0]),
     }

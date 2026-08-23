@@ -2,13 +2,16 @@
 
 用法::
 
-    # 回归（稿件结果）：五折交叉验证，指标 RMSE / MAE / R² / PCC（mean ± std）
-    python main.py --task regression --folds 5
+    conda activate bandrp
+    python main.py                 # 使用 config 中默认 seed
+    python main.py --seed 42       # 以 tag 方式指定随机种子
 
-    # 分类（敏感/耐药）：单次运行，随机划分 train/test/val
-    python main.py --task classification
-
-输出见 README。
+输出:
+    - log/train_<seed>.log                  训练日志
+    - output_dir/results_seed_<seed>.csv    每 epoch 评估结果（含 seed 列）
+    - output_dir/seed.txt                   本次运行使用的随机种子
+    - output_dir/training_curves.png        训练曲线
+    - output_dir/best_model.pth             最优模型（覆盖保存）
 """
 import argparse
 import os
@@ -16,191 +19,107 @@ import os
 import numpy as np
 import pandas as pd
 import torch
-from sklearn.model_selection import KFold
 from tqdm import tqdm
 
 from rmmdrp.config import get_cfg_defaults
-from rmmdrp.data.dataset import build_dataloaders, build_fold_loaders, prepare_data
+from rmmdrp.data.dataset import build_dataloaders
 from rmmdrp.data.loader import load_data
 from rmmdrp.models import RMMDRP
 from rmmdrp.training.trainer import Trainer
 from rmmdrp.utils.logging import setup_logger
 from rmmdrp.utils.metrics import set_seed
-from rmmdrp.utils.plotting import plot_cv_val_rmse, plot_results
-
-REGRESSION_METRICS = ("rmse", "mae", "r2", "pcc")
+from rmmdrp.utils.plotting import plot_results
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description="RMMDRP 药物响应预测")
-    parser.add_argument("--task", type=str, default="regression",
-                        choices=["regression", "classification"],
-                        help="训练任务：regression（回归，默认）/ classification（二分类）")
-    parser.add_argument("--folds", type=int, default=None,
-                        help="交叉验证折数（仅回归任务使用，默认取配置值）")
-    parser.add_argument("--epochs", type=int, default=None,
-                        help="覆盖配置中的 epoch 数（便于快速测试）")
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="RMMDRP training")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="随机种子 tag；缺省使用 config 中的 model.seed")
     return parser.parse_args()
 
 
-def get_device(cfg):
-    return torch.device(f"cuda:{cfg.model.cuda_id}" if torch.cuda.is_available() else "cpu")
+def main() -> None:
+    args = parse_args()
+    cfg = get_cfg_defaults()
+    os.makedirs(cfg.path.savedir, exist_ok=True)
+    seed = cfg.model.seed if args.seed is None else args.seed
+    logger = setup_logger(os.path.join(os.getcwd(), "log"), filename=f"train_{seed}.log")
+    set_seed(seed)
 
+    # 在 results_csv 保存目录记录本次使用的 seed，便于跨 seed 统计
+    seed_file = os.path.join(cfg.path.savedir, "seed.txt")
+    with open(seed_file, "w", encoding="utf-8") as f:
+        f.write(f"{seed}\n")
+    logger.info("Seed %d saved to %s", seed, seed_file)
 
-def build_model(cfg, exp_dim, mut_dim, meth_dim, device):
-    out_dim = 2 if cfg.model.task == "classification" else 1
-    return RMMDRP(cell_exp_dim=exp_dim, cell_mut_dim=mut_dim, cell_meth_dim=meth_dim,
-                  out_dim=out_dim, **cfg).to(device)
+    # ---- 数据加载与划分
+    drug_feature, mut_feature, exp_feature, meth_feature, pairs, cell_ids, drug_ids = load_data(cfg)
+    logger.info("load %s drugs and %s cell lines. total %s pairs",
+                len(drug_ids), len(cell_ids), len(pairs))
 
+    train_loader, test_loader, val_loader = build_dataloaders(
+        drug_feature, mut_feature, exp_feature, meth_feature, pairs, cell_ids, drug_ids,
+        split_method=cfg.data.split_method, batch_size=cfg.data.batch_size)
 
-def build_optimizer_scheduler(cfg, model):
+    # ---- 模型与优化器
+    device = torch.device(f"cuda:{cfg.model.cuda_id}" if torch.cuda.is_available() else "cpu")
+    model = RMMDRP(cell_exp_dim=exp_feature.shape[-1],
+                   cell_mut_dim=mut_feature.shape[-1],
+                   cell_meth_dim=meth_feature.shape[-1],
+                   out_dim=2 if cfg.model.task == "classification" else 1,
+                   **cfg).to(device)
+
     optimizer = torch.optim.SGD(model.parameters(), lr=cfg.model.lr,
                                 momentum=cfg.model.momentum,
                                 weight_decay=cfg.model.weight_decay)
     scheduler = torch.optim.lr_scheduler.StepLR(
         optimizer, cfg.model.lr_decay_step, cfg.model.lr_decay_ratio)
-    return optimizer, scheduler
+    trainer = Trainer(model, device, optimizer, scheduler, cfg.model.alpha, cfg.model.beta,
+                      task=cfg.model.task)
 
-
-def run_classification(cfg, logger, file_logger, data):
-    """二分类单次运行：随机划分 train/test/val，按准确率择优保存模型。"""
-    drug_feature, mut_feature, exp_feature, meth_feature, pairs, cell_ids, drug_ids = data
-    train_loader, test_loader, val_loader = build_dataloaders(
-        drug_feature, mut_feature, exp_feature, meth_feature, pairs, cell_ids, drug_ids,
-        split_method=cfg.data.split_method, batch_size=cfg.data.batch_size,
-        label_dtype=torch.long)
-
-    device = get_device(cfg)
-    model = build_model(cfg, exp_feature.shape[-1], mut_feature.shape[-1],
-                        meth_feature.shape[-1], device)
-    optimizer, scheduler = build_optimizer_scheduler(cfg, model)
-    trainer = Trainer(model, device, optimizer, scheduler,
-                      cfg.model.alpha, cfg.model.beta, task="classification")
-
+    # ---- 训练循环
     best_acc = 0.0
     best_model_path = os.path.join(cfg.path.savedir, "best_model.pth")
     results = []
 
     for epoch in tqdm(range(cfg.model.epoch), desc="Training"):
         epoch_loss, epoch_loss_kl = trainer.train_epoch(epoch, train_loader)
-        train_acc = trainer.evaluate(train_loader)["acc"]
-        test_acc = trainer.evaluate(test_loader)["acc"]
-        val_acc = trainer.evaluate(val_loader)["acc"]
+        train_metrics = trainer.evaluate(train_loader)
+        test_metrics = trainer.evaluate(test_loader)
+        val_metrics = trainer.evaluate(val_loader)
 
-        results.append({"epoch": epoch, "dataset": "train", "loss": epoch_loss,
-                        "loss_kl": epoch_loss_kl, "acc": train_acc})
-        results.append({"epoch": epoch, "dataset": "test", "loss": np.nan,
-                        "loss_kl": np.nan, "acc": test_acc})
-        results.append({"epoch": epoch, "dataset": "val", "loss": np.nan,
-                        "loss_kl": np.nan, "acc": val_acc})
+        results.append({"epoch": epoch, "dataset": "train", "seed": seed,
+                        "loss": epoch_loss, "loss_kl": epoch_loss_kl, **train_metrics})
+        results.append({"epoch": epoch, "dataset": "test", "seed": seed,
+                        "loss": np.nan, "loss_kl": np.nan, **test_metrics})
+        results.append({"epoch": epoch, "dataset": "val", "seed": seed,
+                        "loss": np.nan, "loss_kl": np.nan, **val_metrics})
 
         # 仅保存性能最优的模型（覆盖存储）
-        if test_acc > best_acc and epoch:
-            best_acc = float(test_acc)
+        if test_metrics["acc"] > best_acc and epoch:
+            best_acc = float(test_metrics["acc"])
             torch.save({"acc": best_acc, "epoch": epoch,
                         "model": model.state_dict(),
                         "optimizer": optimizer.state_dict(),
                         "scheduler": scheduler.state_dict()}, best_model_path)
-            file_logger.info("Epoch %d: best model saved -> %s (test_acc=%.4f)",
-                             epoch, best_model_path, best_acc)
+            logger.info("Epoch %d: best model saved -> %s (test_acc=%.4f)",
+                        epoch, best_model_path, best_acc)
 
-        file_logger.info("Epoch %d: train_loss=%.4f train_kl=%.4f train_acc=%.4f test_acc=%.4f val_acc=%.4f best_acc=%.4f",
-                         epoch, epoch_loss, epoch_loss_kl, train_acc, test_acc, val_acc, best_acc)
+        logger.info(
+            "Epoch %d: train(rmse=%.4f r2=%.4f pcc=%.4f mae=%.4f) "
+            "test(rmse=%.4f r2=%.4f pcc=%.4f mae=%.4f) "
+            "val(rmse=%.4f r2=%.4f pcc=%.4f mae=%.4f)",
+            epoch,
+            train_metrics["rmse"], train_metrics["r2"], train_metrics["pcc"], train_metrics["mae"],
+            test_metrics["rmse"], test_metrics["r2"], test_metrics["pcc"], test_metrics["mae"],
+            val_metrics["rmse"], val_metrics["r2"], val_metrics["pcc"], val_metrics["mae"])
 
-    results_csv = os.path.join(cfg.path.savedir, "results.csv")
+    # ---- 结果保存与绘图
+    results_csv = os.path.join(cfg.path.savedir, f"results_seed_{seed}.csv")
     pd.DataFrame(results).to_csv(results_csv, index=False)
-    plot_results(results_csv, cfg.path.savedir)
+    plot_results(results_csv, cfg.path.savedir, filename=f"training_curves_seed_{seed}.png")
     logger.info("Results saved to %s", results_csv)
-
-
-def run_regression_cv(cfg, logger, file_logger, data, n_folds):
-    """回归五折交叉验证：指标 RMSE / MAE / R² / PCC，汇总为 mean ± std。"""
-    drug_feature, mut_feature, exp_feature, meth_feature, pairs, cell_ids, drug_ids = data
-    prepared = prepare_data(drug_feature, mut_feature, exp_feature, meth_feature,
-                            pairs, cell_ids, drug_ids)
-    device = get_device(cfg)
-    kf = KFold(n_splits=n_folds, shuffle=True, random_state=cfg.model.seed)
-
-    fold_metrics = []
-    history_rows = []
-    os.makedirs(cfg.path.savedir, exist_ok=True)
-
-    for fold, (train_idx, val_idx) in enumerate(kf.split(prepared.all_pairs)):
-        train_loader, val_loader = build_fold_loaders(
-            prepared, train_idx, val_idx,
-            batch_size=cfg.data.batch_size, label_dtype=torch.float32)
-
-        model = build_model(cfg, exp_feature.shape[-1], mut_feature.shape[-1],
-                            meth_feature.shape[-1], device)
-        optimizer, scheduler = build_optimizer_scheduler(cfg, model)
-        trainer = Trainer(model, device, optimizer, scheduler,
-                          cfg.model.alpha, cfg.model.beta, task="regression")
-
-        best_rmse = float("inf")
-        best_metrics = {m: float("nan") for m in REGRESSION_METRICS}
-        best_model_path = os.path.join(cfg.path.savedir, f"best_model_fold{fold}.pth")
-
-        for epoch in tqdm(range(cfg.model.epoch), desc=f"Fold {fold + 1}/{n_folds}", leave=False):
-            epoch_loss, _ = trainer.train_epoch(epoch, train_loader)
-            metrics = trainer.evaluate(val_loader)
-            history_rows.append({"fold": fold, "epoch": epoch,
-                                 "train_loss": epoch_loss, "val_rmse": metrics["rmse"]})
-
-            if metrics["rmse"] < best_rmse:
-                best_rmse = metrics["rmse"]
-                best_metrics = {m: metrics[m] for m in REGRESSION_METRICS}
-                torch.save({"fold": fold, "epoch": epoch, "metrics": metrics,
-                            "model": model.state_dict()}, best_model_path)
-
-            file_logger.info("Fold %d Epoch %d: train_loss=%.4f val_rmse=%.4f", fold, epoch, epoch_loss, metrics["rmse"])
-
-        fold_metrics.append({"fold": fold, **best_metrics})
-        logger.info("Fold %d best: RMSE=%.4f MAE=%.4f R2=%.4f PCC=%.4f",
-                    fold, best_metrics["rmse"], best_metrics["mae"],
-                    best_metrics["r2"], best_metrics["pcc"])
-
-    # 汇总 mean ± std
-    df = pd.DataFrame(fold_metrics)
-    means = df[list(REGRESSION_METRICS)].mean()
-    stds = df[list(REGRESSION_METRICS)].std()
-    summary_rows = [{"fold": "mean", **{m: float(means[m]) for m in REGRESSION_METRICS}}]
-    summary_rows.append({"fold": "std", **{m: float(stds[m]) for m in REGRESSION_METRICS}})
-
-    cv_results_csv = os.path.join(cfg.path.savedir, "cv_results.csv")
-    cv_history_csv = os.path.join(cfg.path.savedir, "cv_history.csv")
-    pd.DataFrame(fold_metrics + summary_rows).to_csv(cv_results_csv, index=False)
-    pd.DataFrame(history_rows).to_csv(cv_history_csv, index=False)
-    plot_cv_val_rmse(cv_history_csv, cfg.path.savedir)
-
-    logger.info("CV summary: RMSE=%.4f±%.4f MAE=%.4f±%.4f R2=%.4f±%.4f PCC=%.4f±%.4f",
-                means["rmse"], stds["rmse"], means["mae"], stds["mae"],
-                means["r2"], stds["r2"], means["pcc"], stds["pcc"])
-    logger.info("CV results saved to %s", cv_results_csv)
-
-
-def main():
-    args = parse_args()
-    cfg = get_cfg_defaults()
-    cfg.model.task = args.task
-    cfg.data.binarize = (args.task == "classification")
-    if args.epochs is not None:
-        cfg.model.epoch = args.epochs
-
-    os.makedirs(cfg.path.savedir, exist_ok=True)
-    logger, file_logger = setup_logger(os.path.join(os.getcwd(), "log"))
-    set_seed(cfg.model.seed)
-
-    data = load_data(cfg)
-    _, _, _, _, pairs, cell_ids, drug_ids = data
-    logger.info("task=%s, load %s drugs and %s cell lines. total %s pairs",
-                args.task, len(drug_ids), len(cell_ids), len(pairs))
-
-    if args.task == "classification":
-        run_classification(cfg, logger, file_logger, data)
-    else:
-        n_folds = args.folds if args.folds is not None else cfg.cv.n_folds
-        run_regression_cv(cfg, logger, file_logger, data, n_folds)
-    logger.info("Done.")
+    logger.info("Training finished.")
 
 
 if __name__ == "__main__":

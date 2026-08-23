@@ -26,11 +26,9 @@ _C.data = CN()
 # 划分方式: random / warmstart / cellcoldstart / drugcoldstart / drugcellcoldstart / independent
 _C.data.split_method = "random"
 _C.data.batch_size = 128
-_C.data.binarize = False   # True: 二分类（敏感/耐药）；False: 回归（连续 IC50）
 
 # ------------------------------------------------------------------ 训练
 _C.model = CN()
-_C.model.task = "regression"  # regression（回归）/ classification（二分类）
 _C.model.seed = 2020
 _C.model.epoch = 150
 _C.model.cuda_id = 0
@@ -41,14 +39,11 @@ _C.model.lr_decay_step = 70
 _C.model.lr_decay_ratio = 0.1
 _C.model.alpha = 1e-3   # KL 散度损失权重
 _C.model.beta = 0.5     # HCR 辅助损失权重
-
-# ------------------------------------------------------------------ 交叉验证（回归任务）
-_C.cv = CN()
-_C.cv.n_folds = 5
+_C.model.task = "classification"   # classification / regression
 
 # ------------------------------------------------------------------ 模型结构
 _C.drug = CN()
-_C.drug.drug_in_dim = 2048   # 药物指纹输入维度（Morgan 2048 / Uni-Mol 512）
+_C.drug.drug_in_dim = 2048    # 药物指纹输入维度（Morgan 2048）
 _C.drug.drug_out_dim = 256
 
 _C.cell = CN()

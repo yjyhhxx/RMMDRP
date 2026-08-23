@@ -33,14 +33,7 @@ def load_data(cfg: CfgNode):
         cell_ids/drug_ids: 药敏矩阵的行/列索引
     """
     response = pd.read_csv(cfg.path.response, index_col=0)
-    if cfg.data.binarize:
-        pairs = _binarize_ic50(response)
-    else:
-        # 回归任务：保留连续 IC50 值作为标签
-        pairs = [[cell_id, drug_id, float(row[drug_id])]
-                 for cell_id, row in response.iterrows()
-                 for drug_id in response.columns
-                 if not np.isnan(row[drug_id])]
+    pairs = _binarize_ic50(response)
 
     mut_feature = pd.read_csv(cfg.path.mutation, index_col=0)
     exp_feature = pd.read_csv(cfg.path.expression, index_col=0)

@@ -88,13 +88,12 @@ class Trainer:
 
     @torch.no_grad()
     def evaluate(self, loader) -> dict:
-        """评估：分类返回 {"acc": 准确率}，回归返回 {mse, rmse, mae, r2, pcc}。"""
-        self.model.eval()
-        if self.task == "classification":
-            return {"acc": self._evaluate_classification(loader)}
-        return self._evaluate_regression(loader)
+        """评估：分类任务返回 acc + {rmse, r2, pcc, mae}，回归任务返回 {rmse, r2, pcc, mae}。
 
-    def _evaluate_classification(self, loader):
+        回归指标以“预测分数 vs 真实标签”计算：分类任务用正类 softmax 概率作预测分数。
+        """
+        self.model.eval()
+        preds, labels = [], []
         num = np.zeros(self.NUM_CLASSES)
         correct = np.zeros(self.NUM_CLASSES)
 
@@ -106,28 +105,24 @@ class Trainer:
             label = label.to(self.device)
 
             out, _, _, _ = self._forward_batch(drug_fp, exp, mut, meth)
-            pred = torch.argmax(self.softmax(out), dim=1)
+            if self.task == "classification":
+                prob = self.softmax(out)
+                score = prob[:, 1]
+                pred = torch.argmax(prob, dim=1)
+                for true, p in zip(label.tolist(), pred.tolist()):
+                    num[true] += 1.0
+                    if true == p:
+                        correct[true] += 1.0
+            else:
+                score = out.squeeze(-1)
 
-            for true, p in zip(label.tolist(), pred.tolist()):
-                num[true] += 1.0
-                if true == p:
-                    correct[true] += 1.0
-
-        return float(correct.sum() / num.sum())
-
-    def _evaluate_regression(self, loader):
-        preds, labels = [], []
-
-        for drug_fp, exp, mut, meth, label in loader:
-            drug_fp = drug_fp.to(self.device)
-            exp = exp.to(self.device)
-            mut = mut.to(self.device)
-            meth = meth.to(self.device)
-
-            out, _, _, _ = self._forward_batch(drug_fp, exp, mut, meth)
-            preds.append(out.squeeze(-1).cpu())
-            labels.append(label.cpu())
+            preds.append(score.cpu())
+            labels.append(label.cpu().float())
 
         preds = torch.cat(preds).numpy()
         labels = torch.cat(labels).numpy()
-        return regression_metrics(labels, preds)
+        metrics = regression_metrics(labels, preds)
+        result = {k: metrics[k] for k in ("rmse", "r2", "pcc", "mae")}
+        if self.task == "classification":
+            result["acc"] = float(correct.sum() / num.sum())
+        return result
