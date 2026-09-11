@@ -61,6 +61,20 @@ Training outputs:
 | `output_dir/training_curves.png` | Loss and accuracy curves |
 | `output_dir/best_model.pth` | Best-performing model checkpoint (overwritten upon improvement) |
 
+## TCGA External Evaluation
+
+Evaluate the models trained with multiple random seeds on the TCGA clinical
+dataset (see `/workspace/KDRUG/TCGA_DATASET.md`):
+
+```bash
+bash run.sh                                          # train all seeds (saves best_model_seed_<seed>.pth)
+python evaluate_tcga.py --seeds 42 67 114 514 1919   # ROC/PR curves + metrics -> output_dir/
+```
+
+Outputs: `output_dir/tcga_roc_seed_<seed>.png`, `output_dir/tcga_pr_seed_<seed>.png`,
+`output_dir/tcga_roc_all_seeds.png`, `output_dir/tcga_pr_all_seeds.png`,
+`output_dir/tcga_metrics.csv`.
+
 ## Configuration
 
 All tunable parameters are centralized in `rmmdrp/config.py`, including data paths, the data-splitting strategy, batch size, number of epochs, learning rate, the α/β loss weights, and model architecture dimensions.

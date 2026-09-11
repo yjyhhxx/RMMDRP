@@ -32,3 +32,5 @@ Thumbs.db
 # ---- Jupyter ----
 .ipynb_checkpoints/
 rmmdrp/__pycache__
+baselines/
+output_dir/

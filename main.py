@@ -10,8 +10,8 @@
     - log/train_<seed>.log                  训练日志
     - output_dir/results_seed_<seed>.csv    每 epoch 评估结果（含 seed 列）
     - output_dir/seed.txt                   本次运行使用的随机种子
-    - output_dir/training_curves.png        训练曲线
-    - output_dir/best_model.pth             最优模型（覆盖保存）
+    - output_dir/training_curves_seed_<seed>.png   训练曲线
+    - output_dir/best_model_seed_<seed>.pth        本 seed 最优模型（覆盖保存）
 """
 import argparse
 import os
@@ -79,7 +79,7 @@ def main() -> None:
 
     # ---- 训练循环
     best_acc = 0.0
-    best_model_path = os.path.join(cfg.path.savedir, "best_model.pth")
+    best_model_path = os.path.join(cfg.path.savedir, f"best_model_seed_{seed}.pth")
     results = []
 
     for epoch in tqdm(range(cfg.model.epoch), desc="Training"):
