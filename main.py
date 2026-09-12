@@ -1,161 +1,126 @@
+"""RMMDRP 训练入口。
+
+用法::
+
+    conda activate bandrp
+    python main.py                 # 使用 config 中默认 seed
+    python main.py --seed 42       # 以 tag 方式指定随机种子
+
+输出:
+    - log/train_<seed>.log                  训练日志
+    - output_dir/results_seed_<seed>.csv    每 epoch 评估结果（含 seed 列）
+    - output_dir/seed.txt                   本次运行使用的随机种子
+    - output_dir/training_curves_seed_<seed>.png   训练曲线
+    - output_dir/best_model_seed_<seed>.pth        本 seed 最优模型（覆盖保存）
+"""
+import argparse
 import os
-import torch.optim as optim
-from config import get_cfg_defaults
-from data_load import *
-from data_process import *
-from model import *
-from utils import *
-def train(epoch, model, train_set, device,optimizer, scheduler,  alpha, beta):
-    _loss = 0
-    _loss_kl = 0
-    # 分类损失函数
-    criterion = nn.CrossEntropyLoss()
-    auxi_cross_entropy = nn.CrossEntropyLoss(reduction='none')
 
-    # # 回归损失函数
-    # criterion = nn.MSELoss()  # 改为均方误差损失
-    # auxi_mse_loss = nn.MSELoss(reduction='none')  # 改为均方误差损失
+import numpy as np
+import pandas as pd
+import torch
+from tqdm import tqdm
 
-    model.train() # 换模型为训练模式（启用Dropout/BatchNorm等训练行为）
-    print("Start training ... ")
+from rmmdrp.config import get_cfg_defaults
+from rmmdrp.data.dataset import build_dataloaders
+from rmmdrp.data.loader import load_data
+from rmmdrp.models import RMMDRP
+from rmmdrp.training.trainer import Trainer
+from rmmdrp.utils.logging import setup_logger
+from rmmdrp.utils.metrics import set_seed
+from rmmdrp.utils.plotting import plot_results
 
-    for batch, (drug_data, exp, mut, meth, path, label) in enumerate(train_set):
-        drug_fp = [drug_data[i].to(device) for i in range(len(drug_data))]
-        exp = exp.to(device)
-        mut = mut.to(device)
-        meth = meth.to(device)
-        path = path.to(device)
-        label = label.to(device)
-        optimizer.zero_grad() # 清空上一轮的梯度
 
-        out, auxi_out, mul, std, p = model(drug_fp, [exp, mut, meth, path]) # 模型预测
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="RMMDRP training")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="随机种子 tag；缺省使用 config 中的 model.seed")
+    return parser.parse_args()
 
-        variance_dul = std ** 2
-        variance_dul = variance_dul.view(variance_dul.shape[0], -1)
-        mul = mul.view(mul.shape[0], -1)
-        loss_cls = criterion(out, label)
-        # Loss HCR
-        loss_exp_batch = auxi_cross_entropy(out, label)
-        loss_exp = torch.sum(loss_exp_batch * ((p[:, 0]) * (1 - p[:, 1]) * (1 - p[:, 2]))) / p.shape[0]
-        loss_mut_batch = auxi_cross_entropy(out, label)
-        loss_mut = torch.sum(loss_mut_batch * ((p[:, 0]) * (1 - p[:, 1]) * (p[:, 2]))) / p.shape[0]
-        loss_meth_batch = auxi_cross_entropy(out, label)
-        loss_meth = torch.sum(loss_meth_batch * ((p[:, 2]) * (1 - p[:, 0]) * (1 - p[:, 1]))) / p.shape[0]
 
-        # # Loss HCR (改为MSE版本),回归
-        # loss_exp_batch = auxi_mse_loss(out, label)
-        # loss_exp = torch.sum(loss_exp_batch * ((p[:, 0]) * (1 - p[:, 1]) * (1 - p[:, 2]))) / p.shape[0]
-        #
-        # loss_mut_batch = auxi_mse_loss(out, label)
-        # loss_mut = torch.sum(loss_mut_batch * ((p[:, 0]) * (1 - p[:, 1]) * (p[:, 2]))) / p.shape[0]
-        #
-        # loss_meth_batch = auxi_mse_loss(out, label)
-        # loss_meth = torch.sum(loss_meth_batch * ((p[:, 2]) * (1 - p[:, 0]) * (1 - p[:, 1]))) / p.shape[0]
-        # LossTTL和LossHCR
-        if epoch > 5:
-            loss_fusion = loss_cls + beta * (loss_exp + loss_mut + loss_meth)
-        else:
-            loss_fusion = loss_cls
-        # Loss DR
-        loss_kl = torch.sum(((variance_dul + mul ** 2 - torch.log(variance_dul) - 1) * 0.5), dim=1)
-        loss_kl = torch.mean(loss_kl)
-        loss = loss_fusion + alpha * loss_kl
-        loss.backward()
-        optimizer.step()
-        _loss += loss.item()
-        _loss_kl += loss_kl.item()
-    scheduler.step()
-    return _loss / len(train_set), _loss_kl / len(train_set)
-
-def valid(test_set, model, device):
-    softmax = nn.Softmax(dim=1)
-    n_classes = 2
-    with torch.no_grad():
-        model.eval()
-        # TODO: more flexible
-        num = [0.0 for _ in range(n_classes)]
-        acc = [0.0 for _ in range(n_classes)]
-
-        for batch, (drug_data, exp, mut, meth, path, label) in enumerate(test_set):
-            drug_fp = [drug_data[i].to(device) for i in range(len(drug_data))]
-            exp = exp.to(device)
-            mut = mut.to(device)
-            meth = meth.to(device)
-            path = path.to(device)
-            label = label.to(device)
-            out, auxi_out, mul, std, p = model(drug_fp, [exp, mut, meth, path]) # 模型预测
-            prediction = softmax(out)
-
-            for i in range(exp.shape[0]):
-                ma = np.argmax(prediction[i].cpu().data.numpy())
-                num[label[i]] += 1.0
-                if np.asarray(label[i].cpu()) == ma:
-                    acc[label[i]] += 1.0
-    return sum(acc) / sum(num)
-
-def main():
-    # ----config
+def main() -> None:
+    args = parse_args()
     cfg = get_cfg_defaults()
-    if not os.path.exists(cfg['path']['savedir']):
-        os.makedirs(cfg['path']['savedir'])
-    set_seed(2020)
-    # data load
-    ## 不打**可以吗？？
-    drug_feature, mut_feature, exp_feature, methy_feature, pathway_feature, pair, depmap_id, drug_id = dataload(**cfg)
-    # # drugfeature{'drug1':[[morgan_fp],[ espf_fp],[pubchem_fp]]};cell feature df row:cell column:gene
-    print("load %s drugs and %s cell lines. total %s pairs" % (len(drug_id), len(depmap_id), len(pair)))
-    # set device
-    device = torch.device('cuda:%s' % cfg['model']['cuda_id'] if torch.cuda.is_available() else "cpu")
-    #
-    # # split train and test sets
-    train_set, test_set, val_set = data_process(drug_feature, mut_feature, exp_feature, methy_feature, pathway_feature,
-                                                 pair,
-                                                 depmap_id, drug_id,'random')
-    # # create model
-    model = BANDRP(cell_exp_dim=exp_feature.shape[-1], cell_mut_dim=mut_feature.shape[-1],
-                cell_meth_dim=methy_feature.shape[-1], cell_path_dim=pathway_feature.shape[-1], **cfg).to(device)
-    learning_rate = 0.001
-    lr_decay_step = 70
-    lr_decay_ratio = 0.1
-    optimizer = optim.SGD(model.parameters(), lr=learning_rate, momentum=0.9, weight_decay=1e-4)
+    os.makedirs(cfg.path.savedir, exist_ok=True)
+    seed = cfg.model.seed if args.seed is None else args.seed
+    logger = setup_logger(os.path.join(os.getcwd(), "log"), filename=f"train_{seed}.log")
+    set_seed(seed)
 
-    # 逐步降低学习率
-    scheduler = optim.lr_scheduler.StepLR(optimizer, lr_decay_step, lr_decay_ratio)
-    alpha = 1e-3
-    beta = 0.5
+    # 在 results_csv 保存目录记录本次使用的 seed，便于跨 seed 统计
+    seed_file = os.path.join(cfg.path.savedir, "seed.txt")
+    with open(seed_file, "w", encoding="utf-8") as f:
+        f.write(f"{seed}\n")
+    logger.info("Seed %d saved to %s", seed, seed_file)
+
+    # ---- 数据加载与划分
+    drug_feature, mut_feature, exp_feature, meth_feature, pairs, cell_ids, drug_ids = load_data(cfg)
+    logger.info("load %s drugs and %s cell lines. total %s pairs",
+                len(drug_ids), len(cell_ids), len(pairs))
+
+    train_loader, test_loader, val_loader = build_dataloaders(
+        drug_feature, mut_feature, exp_feature, meth_feature, pairs, cell_ids, drug_ids,
+        split_method=cfg.data.split_method, batch_size=cfg.data.batch_size)
+
+    # ---- 模型与优化器
+    device = torch.device(f"cuda:{cfg.model.cuda_id}" if torch.cuda.is_available() else "cpu")
+    model = RMMDRP(cell_exp_dim=exp_feature.shape[-1],
+                   cell_mut_dim=mut_feature.shape[-1],
+                   cell_meth_dim=meth_feature.shape[-1],
+                   out_dim=2 if cfg.model.task == "classification" else 1,
+                   **cfg).to(device)
+
+    optimizer = torch.optim.SGD(model.parameters(), lr=cfg.model.lr,
+                                momentum=cfg.model.momentum,
+                                weight_decay=cfg.model.weight_decay)
+    scheduler = torch.optim.lr_scheduler.StepLR(
+        optimizer, cfg.model.lr_decay_step, cfg.model.lr_decay_ratio)
+    trainer = Trainer(model, device, optimizer, scheduler, cfg.model.alpha, cfg.model.beta,
+                      task=cfg.model.task)
+
+    # ---- 训练循环
     best_acc = 0.0
-    for epoch in range(cfg['model']['epoch']):
-        print('Epoch: {}: '.format(epoch))
-        epoch_loss,epoch_loss_kl = train(epoch,model,train_set,device,optimizer,scheduler,alpha,beta)
-        acc = valid(test_set,model,device)
-        if acc > best_acc and epoch:
-            best_acc = float(acc)
-            model_name = 'epoch_{}_acc_{}.pth'.format(epoch, acc)
-            saved_dict = {'acc': acc,
-                          'model': model.state_dict(),
-                          'optimizer': optimizer.state_dict(),
-                          'scheduler': scheduler.state_dict()}
-            save_dir = os.path.join(cfg['path']['savedir'], model_name)
-            torch.save(saved_dict, save_dir)
-            print('The best model has been saved at {}.'.format(save_dir))
-            print("Loss: {:.3f}, Acc: {:.3f}".format(epoch_loss, acc))
-        else:
-            print("Loss: {:.3f}, Acc: {:.3f}, Best Acc: {:.3f}".format(epoch_loss, acc, best_acc))
+    best_model_path = os.path.join(cfg.path.savedir, f"best_model_seed_{seed}.pth")
+    results = []
 
-        # 输出loss信息
-        print("Loss: {:.3f}, Acc: {:.3f}".format(epoch_loss, acc))
+    for epoch in tqdm(range(cfg.model.epoch), desc="Training"):
+        epoch_loss, epoch_loss_kl = trainer.train_epoch(epoch, train_loader)
+        train_metrics = trainer.evaluate(train_loader)
+        test_metrics = trainer.evaluate(test_loader)
+        val_metrics = trainer.evaluate(val_loader)
 
-    # test
-    # model = BANDRP(cell_exp_dim=exp_feature.shape[-1], cell_mut_dim=mut_feature.shape[-1],
-    #             cell_meth_dim=methy_feature.shape[-1], cell_path_dim=pathway_feature.shape[-1], **cfg).to(device)
-    # model.load_state_dict(torch.load((cfg['path']['savedir'] + '/model.pt')))
-    # epoch_test_loss, mse, rmse, mae, r2, pearson, pearson_p_value, spearman, spearman_p_value = test(model, test_set,
-    #                                                                                                  myloss)
-    # critier = [mse, rmse, mae, r2, pearson, pearson_p_value, spearman,
-    #            spearman_p_value]
-    # row = [str(i)[:8] for i in critier]
-    # table = print_table(row, only_test=True)
-    # save_ouput(0, epoch_test_loss, table, cfg['path']['savedir'],"test")
+        results.append({"epoch": epoch, "dataset": "train", "seed": seed,
+                        "loss": epoch_loss, "loss_kl": epoch_loss_kl, **train_metrics})
+        results.append({"epoch": epoch, "dataset": "test", "seed": seed,
+                        "loss": np.nan, "loss_kl": np.nan, **test_metrics})
+        results.append({"epoch": epoch, "dataset": "val", "seed": seed,
+                        "loss": np.nan, "loss_kl": np.nan, **val_metrics})
+
+        # 仅保存性能最优的模型（覆盖存储）
+        if test_metrics["acc"] > best_acc and epoch:
+            best_acc = float(test_metrics["acc"])
+            torch.save({"acc": best_acc, "epoch": epoch,
+                        "model": model.state_dict(),
+                        "optimizer": optimizer.state_dict(),
+                        "scheduler": scheduler.state_dict()}, best_model_path)
+            logger.info("Epoch %d: best model saved -> %s (test_acc=%.4f)",
+                        epoch, best_model_path, best_acc)
+
+        logger.info(
+            "Epoch %d: train(rmse=%.4f r2=%.4f pcc=%.4f mae=%.4f) "
+            "test(rmse=%.4f r2=%.4f pcc=%.4f mae=%.4f) "
+            "val(rmse=%.4f r2=%.4f pcc=%.4f mae=%.4f)",
+            epoch,
+            train_metrics["rmse"], train_metrics["r2"], train_metrics["pcc"], train_metrics["mae"],
+            test_metrics["rmse"], test_metrics["r2"], test_metrics["pcc"], test_metrics["mae"],
+            val_metrics["rmse"], val_metrics["r2"], val_metrics["pcc"], val_metrics["mae"])
+
+    # ---- 结果保存与绘图
+    results_csv = os.path.join(cfg.path.savedir, f"results_seed_{seed}.csv")
+    pd.DataFrame(results).to_csv(results_csv, index=False)
+    plot_results(results_csv, cfg.path.savedir, filename=f"training_curves_seed_{seed}.png")
+    logger.info("Results saved to %s", results_csv)
+    logger.info("Training finished.")
+
 
 if __name__ == "__main__":
     main()
